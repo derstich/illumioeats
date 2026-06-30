@@ -1,0 +1,761 @@
+# =============================================================================
+# IllumioEats - a small multi-tier demo app for the k3s cluster, inspired by
+# the classic "yelb" demo app (https://github.com/mreferre/yelb), themed for
+# an Illumio microsegmentation lab and extended with a couple of extra tiers.
+#
+# Tiers (6 containers total):
+#   illumioeats-ui       nginx, static SPA + reverse-proxy to the api        (LoadBalancer)
+#   illumioeats-api      Flask REST API                                     (ClusterIP)
+#   illumioeats-cache    redis, caches the restaurant list for 5s           (ClusterIP)
+#   illumioeats-db       postgres, restaurants + orders                     (ClusterIP, PVC)
+#   illumioeats-worker   background worker, drains the "orders" queue       (no Service)
+#   illumioeats-loadgen  generates continuous synthetic traffic             (no Service)
+#
+# Nice-to-have extras baked in:
+#   - /api/servicemap : live reachability + latency check to cache/db, shown
+#     in the UI as a little "Illumio App Map"-style panel
+#   - every API response shows which pod + node served it (downward API),
+#     refresh the page a few times to watch requests land on different pods
+#   - loadgen keeps real traffic flowing between all tiers without you
+#     having to click around manually - useful to keep Illumination/App Map
+#     populated during a demo
+#   - postgres backed by a PVC (local-path), survives pod restarts
+#   - readiness/liveness probes + resource requests/limits on every tier
+#
+# Deploy:   kubectl apply -f illumioeats-app.yaml
+# Access:   kubectl get svc -n illumioeats illumioeats-ui   (EXTERNAL-IP from MetalLB)
+# Remove:   kubectl delete -f illumioeats-app.yaml
+#
+# Optional: illumioeats-networkpolicies.yaml adds per-tier segmentation
+# rules as NetworkPolicy objects (k3s' default flannel CNI does NOT enforce
+# these - see that file's header for details).
+# =============================================================================
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: illumioeats
+  labels:
+    app: illumioeats
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: illumioeats-db-credentials
+  namespace: illumioeats
+type: Opaque
+stringData:
+  DB_NAME: illumioeats
+  DB_USER: illumioeats
+  DB_PASS: ILlumio1!
+
+---
+# =============================================================================
+# Database tier (postgres)
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: illumioeats-db-init
+  namespace: illumioeats
+data:
+  init.sql: |
+    CREATE TABLE IF NOT EXISTS restaurants (
+        id SERIAL PRIMARY KEY,
+        name TEXT NOT NULL,
+        votes INT DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS orders (
+        id SERIAL PRIMARY KEY,
+        restaurant_id INT REFERENCES restaurants(id),
+        status TEXT DEFAULT 'pending',
+        created_at TIMESTAMP DEFAULT now()
+    );
+
+    INSERT INTO restaurants (name, votes) VALUES
+      ('Zero Trust Tacos', 12),
+      ('Microsegment Mike''s BBQ', 9),
+      ('The Air-Gapped Bistro', 5),
+      ('Ringfence Ramen', 7),
+      ('Policy Engine Pizza', 3);
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: illumioeats-db-data
+  namespace: illumioeats
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: illumioeats-db
+  namespace: illumioeats
+  labels: {app: illumioeats, tier: db}
+  annotations: {com.illumio.app: illumioeats, com.illumio.role: db}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: illumioeats, tier: db}
+  template:
+    metadata:
+      labels: {app: illumioeats, tier: db}
+      annotations: {com.illumio.app: illumioeats, com.illumio.role: db}
+    spec:
+      containers:
+        - name: db
+          image: postgres:16-alpine
+          ports: [{containerPort: 5432}]
+          env:
+            - {name: POSTGRES_DB, valueFrom: {secretKeyRef: {name: illumioeats-db-credentials, key: DB_NAME}}}
+            - {name: POSTGRES_USER, valueFrom: {secretKeyRef: {name: illumioeats-db-credentials, key: DB_USER}}}
+            - {name: POSTGRES_PASSWORD, valueFrom: {secretKeyRef: {name: illumioeats-db-credentials, key: DB_PASS}}}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+            - {name: init, mountPath: /docker-entrypoint-initdb.d}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          readinessProbe:
+            exec: {command: ["pg_isready", "-U", "illumioeats"]}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            exec: {command: ["pg_isready", "-U", "illumioeats"]}
+            initialDelaySeconds: 20
+            periodSeconds: 20
+      volumes:
+        - {name: data, persistentVolumeClaim: {claimName: illumioeats-db-data}}
+        - {name: init, configMap: {name: illumioeats-db-init}}
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: illumioeats-db
+  namespace: illumioeats
+  labels: {app: illumioeats, tier: db}
+  annotations: {com.illumio.app: illumioeats, com.illumio.role: db}
+spec:
+  selector: {app: illumioeats, tier: db}
+  ports: [{port: 5432, targetPort: 5432}]
+
+---
+# =============================================================================
+# Cache tier (redis)
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: illumioeats-cache
+  namespace: illumioeats
+  labels: {app: illumioeats, tier: cache}
+  annotations: {com.illumio.app: illumioeats, com.illumio.role: db}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: illumioeats, tier: cache}
+  template:
+    metadata:
+      labels: {app: illumioeats, tier: cache}
+      annotations: {com.illumio.app: illumioeats, com.illumio.role: db}
+    spec:
+      containers:
+        - name: cache
+          image: redis:7-alpine
+          ports: [{containerPort: 6379}]
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 64Mi}
+          readinessProbe:
+            exec: {command: ["redis-cli", "ping"]}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            exec: {command: ["redis-cli", "ping"]}
+            initialDelaySeconds: 10
+            periodSeconds: 20
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: illumioeats-cache
+  namespace: illumioeats
+  labels: {app: illumioeats, tier: cache}
+  annotations: {com.illumio.app: illumioeats, com.illumio.role: db}
+spec:
+  selector: {app: illumioeats, tier: cache}
+  ports: [{port: 6379, targetPort: 6379}]
+
+---
+# =============================================================================
+# API tier (Flask)
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: illumioeats-api-code
+  namespace: illumioeats
+data:
+  api.py: |
+    import os, time, socket, json
+    from flask import Flask, jsonify, request
+    import redis
+    import psycopg2
+
+    app = Flask(__name__)
+
+    REDIS_HOST = os.environ.get('REDIS_HOST', 'illumioeats-cache')
+    DB_HOST = os.environ.get('DB_HOST', 'illumioeats-db')
+    DB_NAME = os.environ.get('DB_NAME', 'illumioeats')
+    DB_USER = os.environ.get('DB_USER', 'illumioeats')
+    DB_PASS = os.environ.get('DB_PASS', 'changeme')
+    POD_NAME = os.environ.get('POD_NAME', socket.gethostname())
+    NODE_NAME = os.environ.get('NODE_NAME', 'unknown')
+
+    r = redis.Redis(host=REDIS_HOST, port=6379, decode_responses=True, socket_connect_timeout=2)
+
+    def db_conn():
+        return psycopg2.connect(host=DB_HOST, dbname=DB_NAME, user=DB_USER, password=DB_PASS, connect_timeout=3)
+
+    def served_by(payload):
+        payload['served_by'] = {'pod': POD_NAME, 'node': NODE_NAME}
+        return payload
+
+    @app.route('/api/health')
+    def health():
+        return jsonify(served_by({'status': 'ok'}))
+
+    @app.route('/api/restaurants')
+    def restaurants():
+        pageviews = r.incr('pageviews')
+        cached = r.get('restaurants')
+        if cached:
+            return jsonify(served_by({'restaurants': json.loads(cached), 'source': 'cache', 'pageviews': pageviews}))
+        conn = db_conn()
+        cur = conn.cursor()
+        cur.execute("SELECT id, name, votes FROM restaurants ORDER BY votes DESC")
+        rows = [{'id': i, 'name': n, 'votes': v} for i, n, v in cur.fetchall()]
+        conn.close()
+        r.setex('restaurants', 5, json.dumps(rows))
+        return jsonify(served_by({'restaurants': rows, 'source': 'database', 'pageviews': pageviews}))
+
+    @app.route('/api/vote', methods=['POST'])
+    def vote():
+        rid = request.get_json(force=True).get('id')
+        conn = db_conn()
+        cur = conn.cursor()
+        cur.execute("UPDATE restaurants SET votes = votes + 1 WHERE id = %s", (rid,))
+        cur.execute("INSERT INTO orders (restaurant_id, status) VALUES (%s, 'pending')", (rid,))
+        conn.commit()
+        conn.close()
+        r.delete('restaurants')
+        return jsonify(served_by({'ok': True}))
+
+    @app.route('/api/servicemap')
+    def servicemap():
+        results = {}
+        for name, host, port in [('cache', REDIS_HOST, 6379), ('database', DB_HOST, 5432)]:
+            start = time.time()
+            try:
+                s = socket.create_connection((host, port), timeout=2)
+                s.close()
+                results[name] = {'status': 'allowed', 'latency_ms': round((time.time() - start) * 1000, 1)}
+            except ConnectionRefusedError:
+                # port closed / nothing listening - not a policy drop
+                results[name] = {'status': 'refused', 'detail': 'connection refused (no listener)'}
+            except (socket.timeout, TimeoutError):
+                # no response at all within the timeout - the classic signature
+                # of a policy DROP (Illumio VEN or a NetworkPolicy) rather than
+                # a normal failure, which would usually refuse immediately
+                results[name] = {'status': 'blocked', 'detail': 'no response - likely blocked by policy'}
+            except Exception as e:
+                results[name] = {'status': 'error', 'detail': str(e)}
+        return jsonify(served_by({'dependencies': results}))
+
+    @app.route('/api/orders/stats')
+    def order_stats():
+        conn = db_conn()
+        cur = conn.cursor()
+        cur.execute("SELECT status, count(*) FROM orders GROUP BY status")
+        stats = {s: c for s, c in cur.fetchall()}
+        conn.close()
+        return jsonify(served_by({'stats': stats}))
+
+    @app.route('/api/loadgen', methods=['GET'])
+    def loadgen_get():
+        # unset key = disabled, matches the "off by default" requirement
+        enabled = r.get('loadgen_enabled') == '1'
+        return jsonify(served_by({'enabled': enabled}))
+
+    @app.route('/api/loadgen', methods=['POST'])
+    def loadgen_set():
+        enabled = bool(request.get_json(force=True).get('enabled'))
+        r.set('loadgen_enabled', '1' if enabled else '0')
+        return jsonify(served_by({'enabled': enabled}))
+
+    if __name__ == '__main__':
+        app.run(host='0.0.0.0', port=5000)
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: illumioeats-api
+  namespace: illumioeats
+  labels: {app: illumioeats, tier: api}
+  annotations: {com.illumio.app: illumioeats, com.illumio.role: processing}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: illumioeats, tier: api}
+  template:
+    metadata:
+      labels: {app: illumioeats, tier: api}
+      annotations: {com.illumio.app: illumioeats, com.illumio.role: processing}
+    spec:
+      containers:
+        - name: api
+          image: python:3.12-slim
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              pip install --no-cache-dir --quiet flask==3.0.3 redis==5.0.4 psycopg2-binary==2.9.9
+              python /scripts/api.py
+          ports: [{containerPort: 5000}]
+          env:
+            - {name: REDIS_HOST, value: illumioeats-cache}
+            - {name: DB_HOST, value: illumioeats-db}
+            - {name: DB_NAME, valueFrom: {secretKeyRef: {name: illumioeats-db-credentials, key: DB_NAME}}}
+            - {name: DB_USER, valueFrom: {secretKeyRef: {name: illumioeats-db-credentials, key: DB_USER}}}
+            - {name: DB_PASS, valueFrom: {secretKeyRef: {name: illumioeats-db-credentials, key: DB_PASS}}}
+            - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
+            - {name: NODE_NAME, valueFrom: {fieldRef: {fieldPath: spec.nodeName}}}
+          volumeMounts:
+            - {name: api-code, mountPath: /scripts}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: 300m, memory: 256Mi}
+          readinessProbe:
+            httpGet: {path: /api/health, port: 5000}
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /api/health, port: 5000}
+            initialDelaySeconds: 30
+            periodSeconds: 20
+      volumes:
+        - {name: api-code, configMap: {name: illumioeats-api-code}}
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: illumioeats-api
+  namespace: illumioeats
+  labels: {app: illumioeats, tier: api}
+  annotations: {com.illumio.app: illumioeats, com.illumio.role: processing}
+spec:
+  selector: {app: illumioeats, tier: api}
+  ports: [{port: 5000, targetPort: 5000}]
+
+---
+# =============================================================================
+# Worker tier - drains the "orders" queue in the background (extra container
+# beyond the classic yelb 4-tier layout)
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: illumioeats-worker-code
+  namespace: illumioeats
+data:
+  worker.py: |
+    import os, time, psycopg2
+
+    DB_HOST = os.environ.get('DB_HOST', 'illumioeats-db')
+    DB_NAME = os.environ.get('DB_NAME', 'illumioeats')
+    DB_USER = os.environ.get('DB_USER', 'illumioeats')
+    DB_PASS = os.environ.get('DB_PASS', 'changeme')
+
+    def db_conn():
+        return psycopg2.connect(host=DB_HOST, dbname=DB_NAME, user=DB_USER, password=DB_PASS, connect_timeout=3)
+
+    print("illumioeats-worker started", flush=True)
+    while True:
+        try:
+            conn = db_conn()
+            cur = conn.cursor()
+            cur.execute("SELECT id FROM orders WHERE status = 'pending' ORDER BY id LIMIT 5")
+            rows = cur.fetchall()
+            for (oid,) in rows:
+                time.sleep(0.5)
+                cur.execute("UPDATE orders SET status = 'completed' WHERE id = %s", (oid,))
+                conn.commit()
+                print(f"order {oid} completed", flush=True)
+            conn.close()
+        except Exception as e:
+            print(f"worker error: {e}", flush=True)
+        time.sleep(3)
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: illumioeats-worker
+  namespace: illumioeats
+  labels: {app: illumioeats, tier: worker}
+  annotations: {com.illumio.app: illumioeats, com.illumio.role: processing}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: illumioeats, tier: worker}
+  template:
+    metadata:
+      labels: {app: illumioeats, tier: worker}
+      annotations: {com.illumio.app: illumioeats, com.illumio.role: processing}
+    spec:
+      containers:
+        - name: worker
+          image: python:3.12-slim
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              pip install --no-cache-dir --quiet psycopg2-binary==2.9.9
+              python /scripts/worker.py
+          env:
+            - {name: DB_HOST, value: illumioeats-db}
+            - {name: DB_NAME, valueFrom: {secretKeyRef: {name: illumioeats-db-credentials, key: DB_NAME}}}
+            - {name: DB_USER, valueFrom: {secretKeyRef: {name: illumioeats-db-credentials, key: DB_USER}}}
+            - {name: DB_PASS, valueFrom: {secretKeyRef: {name: illumioeats-db-credentials, key: DB_PASS}}}
+          volumeMounts:
+            - {name: worker-code, mountPath: /scripts}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 150m, memory: 128Mi}
+      volumes:
+        - {name: worker-code, configMap: {name: illumioeats-worker-code}}
+
+---
+# =============================================================================
+# UI tier (nginx, static SPA + reverse proxy to the api)
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: illumioeats-ui-nginx
+  namespace: illumioeats
+data:
+  default.conf: |
+    server {
+        listen 80;
+        location / {
+            root /usr/share/nginx/html;
+            index index.html;
+        }
+        location /api/ {
+            proxy_pass http://illumioeats-api:5000/api/;
+        }
+    }
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: illumioeats-ui-html
+  namespace: illumioeats
+data:
+  index.html: |
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+    <meta charset="UTF-8">
+    <title>IllumioEats</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&family=Open+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+    <style>
+      :root {
+        --color-primary: #FF5500;
+        --color-secondary: #4ECDC4;
+        --color-accent: #FFE66D;
+        --color-background: #F7F7F7;
+        --color-text: #2C3E50;
+        --color-bad: #E74C3C;
+        --font-primary: 'Poppins', sans-serif;
+        --font-secondary: 'Open Sans', sans-serif;
+      }
+      * { box-sizing: border-box; margin: 0; padding: 0; }
+      body { font-family: var(--font-secondary); color: var(--color-text); background: var(--color-background); }
+      header { background: var(--color-primary); padding: 20px 32px; display: flex; justify-content: space-between; align-items: center; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+      header .title { font-family: var(--font-primary); font-size: 22px; font-weight: 600; color: white; }
+      header .logo { height: 36px; filter: brightness(0) invert(1); }
+      main { max-width: 1100px; margin: 0 auto; padding: 32px; }
+      h2.intro { font-family: var(--font-primary); text-align: center; margin-bottom: 24px; font-weight: 500; }
+      .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-bottom: 24px; }
+      .card { background: white; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); overflow: hidden; transition: transform .2s; }
+      .card:hover { transform: translateY(-2px); }
+      .card-header { background: var(--color-background); padding: 12px 16px; font-weight: 600; font-family: var(--font-primary); border-bottom: 1px solid #eee; }
+      .card-body { padding: 12px 16px; font-size: 14px; color: #5a6b7a; }
+      .card-footer { padding: 12px 16px; display: flex; justify-content: space-between; align-items: center; border-top: 1px solid #eee; }
+      .votes { color: var(--color-secondary); font-weight: 700; }
+      button { font-family: var(--font-primary); background: var(--color-primary); color: white; border: none; padding: 8px 16px; border-radius: 6px; cursor: pointer; font-weight: 500; }
+      button:hover { opacity: .85; }
+      .panels { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 24px; }
+      .panel { background: white; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); padding: 16px; }
+      .panel h3 { font-family: var(--font-primary); font-size: 13px; text-transform: uppercase; letter-spacing: .5px; color: #7f8c9a; margin-bottom: 12px; }
+      .stat-row { display: flex; justify-content: space-between; padding: 6px 0; font-size: 14px; }
+      .servicemap-row { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid #f0f0f0; font-size: 14px; }
+      .servicemap-row:last-child { border-bottom: none; }
+      .servicemap-row.blocked { background: rgba(231,76,60,.06); border-radius: 6px; padding-left: 8px; padding-right: 8px; animation: pulse 1.4s ease-in-out infinite; }
+      @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
+      .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 8px; }
+      .dot.ok { background: var(--color-secondary); }
+      .dot.bad { background: var(--color-bad); }
+      .badge { font-size: 10px; font-weight: 700; text-transform: uppercase; padding: 2px 8px; border-radius: 4px; }
+      .badge.allowed { background: rgba(78,205,196,.15); color: #18948c; }
+      .badge.blocked { background: rgba(231,76,60,.15); color: var(--color-bad); }
+      .badge.refused { background: rgba(255,230,109,.4); color: #8a6d00; }
+      .hint { font-size: 11px; color: #95a5af; margin-top: 10px; }
+      .footer-stats { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+      .stat-chip { background: var(--color-background); border-radius: 6px; padding: 6px 12px; font-size: 12px; }
+      .about { background: white; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); padding: 16px; display: flex; align-items: center; gap: 12px; }
+      .about img { height: 24px; }
+      .about a.brand { color: var(--color-text); text-decoration: none; font-weight: 600; font-family: var(--font-primary); }
+      .loadgen-control { display: flex; align-items: center; gap: 12px; background: white; border-radius: 8px; padding: 12px 16px; margin-bottom: 24px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+      .loadgen-control .label { font-family: var(--font-primary); font-weight: 600; font-size: 14px; }
+      .loadgen-control .state { font-size: 12px; font-weight: 700; color: #95a5af; }
+      .loadgen-control .state.on { color: var(--color-secondary); }
+      .switch { position: relative; display: inline-block; width: 44px; height: 24px; }
+      .switch input { opacity: 0; width: 0; height: 0; }
+      .switch .slider { position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; background-color: #ccc; transition: .3s; border-radius: 24px; }
+      .switch .slider:before { position: absolute; content: ""; height: 18px; width: 18px; left: 3px; bottom: 3px; background-color: white; transition: .3s; border-radius: 50%; }
+      .switch input:checked + .slider { background-color: var(--color-secondary); }
+      .switch input:checked + .slider:before { transform: translateX(20px); }
+    </style>
+    </head>
+    <body>
+      <header>
+        <span class="title">Illumio Restaurant Picker</span>
+        <img class="logo" alt="Illumio" src="data:image/png;base64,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">
+      </header>
+      <main>
+        <h2 class="intro">Welcome to IllumioEats — vote for your favorite restaurant and watch traffic flow, segmented by design.</h2>
+
+        <div class="loadgen-control">
+          <label class="switch">
+            <input type="checkbox" id="loadgenToggle">
+            <span class="slider"></span>
+          </label>
+          <span class="label">Traffic Generator</span>
+          <span class="state" id="loadgenState">OFF</span>
+        </div>
+
+        <div class="grid" id="restaurants"></div>
+
+        <div class="panels">
+          <div class="panel">
+            <h3>Live Stats</h3>
+            <div class="stat-row"><span>Page views</span><span id="pageviews">-</span></div>
+            <div class="stat-row"><span>API server</span><span id="apiServer">-</span></div>
+            <div id="orderStats" class="footer-stats"></div>
+          </div>
+          <div class="panel">
+            <h3>Service Map</h3>
+            <div id="servicemap"></div>
+            <div class="hint">Turns red and pulses if Illumio (or a NetworkPolicy) blocks this tier-to-tier flow.</div>
+          </div>
+        </div>
+
+        <div class="about">
+          <img alt="Illumio" src="data:image/png;base64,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">
+          <a class="brand" href="https://illumio.com" target="_blank">About Illumio — Zero Trust Segmentation</a>
+        </div>
+      </main>
+      <script>
+        async function loadRestaurants() {
+          const res = await fetch('/api/restaurants');
+          const data = await res.json();
+          const grid = document.getElementById('restaurants');
+          grid.innerHTML = '';
+          data.restaurants.forEach(rst => {
+            const card = document.createElement('div');
+            card.className = 'card';
+            card.innerHTML = `<div class="card-header">${rst.name}</div><div class="card-body">Vote to keep this place on the menu.</div><div class="card-footer"><span class="votes">${rst.votes} votes</span><button data-id="${rst.id}">Vote</button></div>`;
+            grid.appendChild(card);
+          });
+          document.querySelectorAll('button[data-id]').forEach(btn => {
+            btn.onclick = async () => {
+              await fetch('/api/vote', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ id: Number(btn.dataset.id) }) });
+              loadRestaurants();
+            };
+          });
+          document.getElementById('pageviews').innerText = data.pageviews;
+          document.getElementById('apiServer').innerText = `${data.served_by.pod} (${data.served_by.node})`;
+        }
+
+        async function loadServiceMap() {
+          const res = await fetch('/api/servicemap');
+          const data = await res.json();
+          const el = document.getElementById('servicemap');
+          el.innerHTML = '';
+          Object.entries(data.dependencies).forEach(([name, info]) => {
+            const row = document.createElement('div');
+            const ok = info.status === 'allowed';
+            row.className = 'servicemap-row' + (info.status === 'blocked' ? ' blocked' : '');
+            const label = ok ? `${info.latency_ms} ms` : (info.status === 'blocked' ? 'BLOCKED BY POLICY' : info.detail);
+            row.innerHTML = `<span><span class="dot ${ok ? 'ok' : 'bad'}"></span>${name}</span><span class="badge ${info.status}">${label}</span>`;
+            el.appendChild(row);
+          });
+        }
+
+        async function loadOrderStats() {
+          const res = await fetch('/api/orders/stats');
+          const data = await res.json();
+          const el = document.getElementById('orderStats');
+          el.innerHTML = Object.entries(data.stats).map(([k, v]) => `<span class="stat-chip">${k}: ${v}</span>`).join('');
+        }
+
+        async function loadLoadgenState() {
+          const res = await fetch('/api/loadgen');
+          const data = await res.json();
+          document.getElementById('loadgenToggle').checked = data.enabled;
+          const stateEl = document.getElementById('loadgenState');
+          stateEl.innerText = data.enabled ? 'ON' : 'OFF';
+          stateEl.className = 'state' + (data.enabled ? ' on' : '');
+        }
+
+        document.getElementById('loadgenToggle').addEventListener('change', async (e) => {
+          await fetch('/api/loadgen', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ enabled: e.target.checked }) });
+          const stateEl = document.getElementById('loadgenState');
+          stateEl.innerText = e.target.checked ? 'ON' : 'OFF';
+          stateEl.className = 'state' + (e.target.checked ? ' on' : '');
+        });
+
+        function refreshAll() { loadRestaurants(); loadServiceMap(); loadOrderStats(); loadLoadgenState(); }
+        refreshAll();
+        setInterval(refreshAll, 4000);
+      </script>
+    </body>
+    </html>
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: illumioeats-ui
+  namespace: illumioeats
+  labels: {app: illumioeats, tier: ui}
+  annotations: {com.illumio.app: illumioeats, com.illumio.role: web}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: illumioeats, tier: ui}
+  template:
+    metadata:
+      labels: {app: illumioeats, tier: ui}
+      annotations: {com.illumio.app: illumioeats, com.illumio.role: web}
+    spec:
+      containers:
+        - name: ui
+          image: nginx:1.27-alpine
+          ports: [{containerPort: 80}]
+          volumeMounts:
+            - {name: html, mountPath: /usr/share/nginx/html}
+            - {name: nginx-conf, mountPath: /etc/nginx/conf.d}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 200m, memory: 128Mi}
+          readinessProbe:
+            httpGet: {path: /, port: 80}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /, port: 80}
+            initialDelaySeconds: 10
+            periodSeconds: 20
+      volumes:
+        - {name: html, configMap: {name: illumioeats-ui-html}}
+        - {name: nginx-conf, configMap: {name: illumioeats-ui-nginx}}
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: illumioeats-ui
+  namespace: illumioeats
+  labels: {app: illumioeats, tier: ui}
+  annotations: {com.illumio.app: illumioeats, com.illumio.role: web}
+spec:
+  type: LoadBalancer
+  selector: {app: illumioeats, tier: ui}
+  ports: [{port: 80, targetPort: 80}]
+
+---
+# =============================================================================
+# Loadgen tier - continuously generates synthetic traffic against the UI/API
+# so the app keeps producing live flows for a demo without manual clicking.
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: illumioeats-loadgen-script
+  namespace: illumioeats
+data:
+  loadgen.sh: |
+    #!/bin/sh
+    echo "illumioeats-loadgen started (idle - off by default, toggle in the UI)"
+    while true; do
+      STATE=$(wget -q -O - http://illumioeats-api:5000/api/loadgen 2>/dev/null)
+      case "$STATE" in
+        *'"enabled":true'*|*'"enabled": true'*)
+          wget -q -O /dev/null http://illumioeats-ui/ || true
+          wget -q -O /dev/null http://illumioeats-api:5000/api/restaurants || true
+          ID=$((RANDOM % 5 + 1))
+          wget -q -O /dev/null \
+            --header="Content-Type: application/json" \
+            --post-data="{\"id\":${ID}}" \
+            http://illumioeats-api:5000/api/vote || true
+          ;;
+      esac
+      sleep 2
+    done
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: illumioeats-loadgen
+  namespace: illumioeats
+  labels: {app: illumioeats, tier: loadgen}
+  annotations: {com.illumio.app: illumioeats, com.illumio.role: processing}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: illumioeats, tier: loadgen}
+  template:
+    metadata:
+      labels: {app: illumioeats, tier: loadgen}
+      annotations: {com.illumio.app: illumioeats, com.illumio.role: processing}
+    spec:
+      containers:
+        - name: loadgen
+          image: alpine:3.20
+          command: ["/bin/sh", "/scripts/loadgen.sh"]
+          volumeMounts:
+            - {name: loadgen-script, mountPath: /scripts}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+      volumes:
+        - {name: loadgen-script, configMap: {name: illumioeats-loadgen-script, defaultMode: 0755}}
