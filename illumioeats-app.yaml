@@ -37,6 +37,7 @@ metadata:
   name: illumioeats
   labels:
     app: illumioeats
+  annotations: {com.illumio.app: illumioeats}
 
 ---
 apiVersion: v1
@@ -161,7 +162,7 @@ metadata:
   name: illumioeats-cache
   namespace: illumioeats
   labels: {app: illumioeats, tier: cache}
-  annotations: {com.illumio.app: illumioeats, com.illumio.role: db}
+  annotations: {com.illumio.app: illumioeats, com.illumio.role: cache}
 spec:
   replicas: 1
   selector:
@@ -169,7 +170,7 @@ spec:
   template:
     metadata:
       labels: {app: illumioeats, tier: cache}
-      annotations: {com.illumio.app: illumioeats, com.illumio.role: db}
+      annotations: {com.illumio.app: illumioeats, com.illumio.role: cache}
     spec:
       containers:
         - name: cache
@@ -194,7 +195,7 @@ metadata:
   name: illumioeats-cache
   namespace: illumioeats
   labels: {app: illumioeats, tier: cache}
-  annotations: {com.illumio.app: illumioeats, com.illumio.role: db}
+  annotations: {com.illumio.app: illumioeats, com.illumio.role: cache}
 spec:
   selector: {app: illumioeats, tier: cache}
   ports: [{port: 6379, targetPort: 6379}]
